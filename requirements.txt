@@ -1,0 +1,13 @@
+# Scraping (scrape_reviews.py)
+requests>=2.31
+beautifulsoup4>=4.12
+lxml>=5.0
+selenium>=4.20
+
+# Analysis (sentiment_analysis.ipynb)
+pandas>=2.1
+numpy>=1.26
+matplotlib>=3.9
+nltk>=3.9
+wordcloud>=1.9
+jupyter

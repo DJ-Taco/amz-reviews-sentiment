@@ -19,13 +19,14 @@ logs/
 *.log
 wdm_cache/
 debug_amazon_page_*.html
+debug_html/
 
 # Selenium/cookies (never commit)
 amazon_cookies.json
 
-# Data (you can upload small sample CSVs under examples/ if you want)
-data/
+# Data: only the sanitized raw sample is committed; everything else is local
 *.csv
+!data/amazon_reviews_B07HRJ2VPK.csv
 
 # Jupyter
 .profile
