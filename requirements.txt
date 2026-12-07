@@ -11,3 +11,6 @@ matplotlib>=3.9
 nltk>=3.9
 wordcloud>=1.9
 jupyter
+
+# Tests
+pytest
