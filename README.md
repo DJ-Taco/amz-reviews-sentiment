@@ -14,6 +14,7 @@ I built a lightweight pipeline to collect review data from Amazon, clean and str
 | `scrape_reviews.py` | Command-line scraper: fetches reviews for an ASIN and writes a CSV |
 | `sentiment_analysis.ipynb` | Cleaning, EDA, VADER sentiment, and word clouds (reads the CSV only) |
 | `data/amazon_reviews_B07HRJ2VPK.csv` | The 100-review sample from September 2025 (reviewer names removed) |
+| `tests/` | Offline parser tests (`python -m pytest tests`) |
 | `requirements.txt` | Python dependencies |
 
 ## Business Questions
@@ -145,6 +146,12 @@ pip install -r requirements.txt
 jupyter lab sentiment_analysis.ipynb
 ```
 The notebook reads `data/amazon_reviews_B07HRJ2VPK.csv` and writes `data/amazon_reviews_with_sentiment.csv` (git-ignored).
+
+### See which flavors a product has
+```bash
+python scrape_reviews.py --list-flavors --method selenium --login-wait 120
+```
+This prints each flavor with its ASIN(s), its total star ratings, and how many of those are **written reviews**. Only written reviews can be scraped. Counts are summed across sizes, and the per-variant table is saved to `data/flavors_<ASIN>.csv`. Add `--no-counts` for just the flavor list (one page load instead of one per variant).
 
 ### Collect fresh reviews
 Needs Google Chrome; Selenium downloads a matching driver automatically.

@@ -13,8 +13,9 @@ Two ways to fetch pages:
 Reviewer names are not collected: the analysis does not need them, and it
 keeps personal data out of the saved CSV.
 
-Example:
+Examples:
     python scrape_reviews.py --asin B07HRJ2VPK --pages 10 --method selenium
+    python scrape_reviews.py --list-flavors --method selenium --login-wait 120
 
 Amazon's page layout changes often, so the CSS selectors below may need
 updating. Use ``--debug-html`` to save the raw HTML of any page that parsed
@@ -359,6 +360,261 @@ def fetch_with_selenium(
     return results
 
 
+# --------------------------------------------------------------------------
+# Flavor listing (--list-flavors)
+# --------------------------------------------------------------------------
+
+@dataclass
+class Variant:
+    asin: str
+    flavor: str
+    size: str = ""
+
+
+def _balanced_json(text: str, start: int):
+    """Decode the JSON object or array that begins at ``text[start]``."""
+    import json
+
+    obj, _ = json.JSONDecoder().raw_decode(text, start)
+    return obj
+
+
+def _json_after(text: str, key: str):
+    """Return the JSON value that follows ``"key":`` in inline JS, or None."""
+    m = re.search(r'"%s"\s*:\s*' % re.escape(key), text)
+    if not m:
+        return None
+    try:
+        return _balanced_json(text, m.end())
+    except ValueError:
+        return None
+
+
+def parse_variants(html: str) -> list[Variant]:
+    """Extract the product's variations (one per ASIN) from a /dp/ page.
+
+    Amazon has served this data in several shapes over the years. Each
+    strategy is tried in turn; the first that yields results wins.
+    """
+    # 1) Classic twister: {"ASIN": ["Classic Milk Tea", "25 Servings"], ...}
+    values = _json_after(html, "dimensionValuesDisplayData")
+    if isinstance(values, dict) and values:
+        dims = _json_after(html, "dimensionsDisplay") or []
+        dims = [str(d).lower() for d in dims] if isinstance(dims, list) else []
+        f_idx = next((i for i, d in enumerate(dims) if "flavor" in d), 0)
+        s_idx = next((i for i, d in enumerate(dims) if "size" in d), None)
+        out = []
+        for asin, vals in values.items():
+            if not isinstance(vals, list) or not vals:
+                continue
+            flavor = vals[f_idx] if f_idx < len(vals) else vals[0]
+            size = vals[s_idx] if s_idx is not None and s_idx < len(vals) else ""
+            out.append(Variant(asin, str(flavor), str(size)))
+        if out:
+            return out
+
+    # 2) Index form: asinVariationValues {"ASIN": {"flavor_name": "3", ...}}
+    #    with variationValues {"flavor_name": ["A", "B", ...], ...}
+    av = _json_after(html, "asinVariationValues")
+    vv = _json_after(html, "variationValues")
+    if isinstance(av, dict) and isinstance(vv, dict):
+        out = []
+        for asin, dims in av.items():
+            if not isinstance(dims, dict):
+                continue
+
+            def lookup(key):
+                names = vv.get(key) or []
+                idx = dims.get(key)
+                try:
+                    return names[int(idx)]
+                except (TypeError, ValueError, IndexError):
+                    return ""
+
+            flavor = lookup("flavor_name")
+            if flavor:
+                out.append(Variant(asin, flavor, lookup("size_name")))
+        if out:
+            return out
+
+    # 3) Swatch markup: <li data-asin="..."> inside the flavor selector
+    soup = BeautifulSoup(html, BS_PARSER)
+    out = []
+    for li in soup.select(
+        "#variation_flavor_name li[data-asin], #inline-twister-row-flavor_name li[data-asin], "
+        "#tp-inline-twister-dim-values-container li[data-asin]"
+    ):
+        asin = li.get("data-asin") or li.get("data-defaultasin")
+        label = (
+            _text(li.select_one(".swatch-title-text-display, .swatch-title-text"))
+            or (li.select_one("img") or {}).get("alt", "")
+            or re.sub(r"^Click to select\s*", "", li.get("title", ""))
+        )
+        if asin and label:
+            out.append(Variant(asin, label.strip()))
+    return out
+
+
+def parse_product_rating(html: str) -> tuple[int | None, float | None]:
+    """Total ratings and star average shown on a /dp/ page (all variants)."""
+    soup = BeautifulSoup(html, BS_PARSER)
+    count_txt = _text(soup.select_one("#acrCustomerReviewText"))
+    avg_el = soup.select_one("#acrPopover")
+    avg_txt = (avg_el.get("title", "") if avg_el else "") or _text(
+        soup.select_one('[data-hook="rating-out-of-text"]')
+    )
+    m_count = re.search(r"([\d,]+)", count_txt)
+    m_avg = re.search(r"([\d.]+)\s+out of\s+5", avg_txt)
+    return (
+        int(m_count.group(1).replace(",", "")) if m_count else None,
+        float(m_avg.group(1)) if m_avg else None,
+    )
+
+
+def parse_review_counts(html: str) -> tuple[int | None, int | None]:
+    """(total ratings, ratings with written reviews) from a reviews page.
+
+    Handles "1,234 total ratings, 210 with reviews" and the older
+    "Showing 1-10 of 210 reviews" banner.
+    """
+    soup = BeautifulSoup(html, BS_PARSER)
+    txt = _text(
+        soup.select_one('[data-hook="cr-filter-info-review-rating-count"]')
+        or soup.select_one("#filter-info-section")
+    ).lower()
+    total = re.search(r"([\d,]+)\s+(?:total|global)\s+ratings?", txt)
+    with_reviews = re.search(r"([\d,]+)\s+with reviews?", txt) or re.search(
+        r"of\s+([\d,]+)\s+reviews?", txt
+    )
+    as_int = lambda m: int(m.group(1).replace(",", "")) if m else None
+    return as_int(total), as_int(with_reviews)
+
+
+def _on_signin_page(url: str, html: str) -> bool:
+    return "/ap/signin" in url or 'id="ap_email"' in html
+
+
+class PageLoader:
+    """Fetch pages with requests, switching to Selenium once blocked."""
+
+    def __init__(self, method: str, headless: bool, login_wait: int):
+        self.method = method
+        self.headless = headless
+        self.login_wait = login_wait
+        self.session = requests.Session()
+        self.session.headers.update(DEFAULT_HEADERS)
+        self.driver = None
+
+    def _selenium(self, url: str) -> str:
+        if self.driver is None:
+            self.driver = create_driver(self.headless)
+        self.driver.get(url)
+        html = self.driver.page_source
+        if self.login_wait and (_on_signin_page(self.driver.current_url, html) or looks_blocked(html)):
+            log.info("Sign in or solve the check in the Chrome window (waiting up to %ds)...", self.login_wait)
+            deadline = time.time() + self.login_wait
+            while time.time() < deadline:
+                time.sleep(2)
+                html = self.driver.page_source
+                if not (_on_signin_page(self.driver.current_url, html) or looks_blocked(html)):
+                    # after sign-in Amazon may land elsewhere; reload the target
+                    self.driver.get(url)
+                    html = self.driver.page_source
+                    break
+        _dismiss_overlays(self.driver)
+        return html
+
+    def get(self, url: str) -> str | None:
+        """Return the page HTML, or None if it is blocked or unavailable."""
+        if self.method in ("auto", "requests") and self.driver is None:
+            try:
+                resp = self.session.get(url, timeout=REQUEST_TIMEOUT)
+                if resp.status_code == 200 and not looks_blocked(resp.text):
+                    return resp.text
+                log.info("[requests] %s blocked (HTTP %s)", url, resp.status_code)
+            except requests.RequestException as exc:
+                log.info("[requests] %s failed: %s", url, exc)
+            if self.method == "requests":
+                return None
+            log.info("Switching to Selenium.")
+        html = self._selenium(url)
+        return None if looks_blocked(html) else html
+
+    def close(self):
+        if self.driver is not None:
+            self.driver.quit()
+
+
+def list_flavors(
+    asin: str,
+    domain: str = "com",
+    method: str = "auto",
+    headless: bool = False,
+    login_wait: int = 0,
+    counts: bool = True,
+    debug_dir: Path | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """List a product's flavors and, optionally, review counts per flavor.
+
+    Per-flavor counts come from each variant's reviews page filtered to that
+    exact variant (``formatType=current_format``), summed across sizes.
+    Returns (per-variant DataFrame, product-level summary dict).
+    """
+    loader = PageLoader(method, headless, login_wait)
+    try:
+        html = loader.get(f"https://www.amazon.{domain}/dp/{asin}")
+        if html is None:
+            raise RuntimeError("Product page was blocked. Try --method selenium --login-wait 120.")
+        _save_debug_html(debug_dir, 0, html)  # keep the product page for checking the parser
+        variants = parse_variants(html)
+        total, average = parse_product_rating(html)
+        summary = {"asin": asin, "total_ratings": total, "average_stars": average}
+        if not variants:
+            log.warning("No flavor selector found; the product may have a single flavor.")
+            variants = [Variant(asin, "(single variant)")]
+
+        rows = []
+        for i, v in enumerate(variants, 1):
+            row = asdict(v) | {"ratings": None, "written_reviews": None}
+            if counts:
+                url = with_query(
+                    f"https://www.amazon.{domain}/product-reviews/{v.asin}/",
+                    formatType="current_format",
+                    reviewerType="all_reviews",
+                )
+                page = loader.get(url)
+                if page is None:
+                    log.warning("Reviews page for %s blocked; counts left blank.", v.asin)
+                else:
+                    row["ratings"], row["written_reviews"] = parse_review_counts(page)
+                    if row["ratings"] is None and row["written_reviews"] is None:
+                        _save_debug_html(debug_dir, i, page)
+                log.info("[%d/%d] %s %s: %s ratings, %s written",
+                         i, len(variants), v.flavor, v.size, row["ratings"], row["written_reviews"])
+                time.sleep(random.uniform(*PAUSE_RANGE))
+            rows.append(row)
+    finally:
+        loader.close()
+    return pd.DataFrame(rows), summary
+
+
+def print_flavor_table(df: pd.DataFrame, summary: dict) -> None:
+    print(f"\nProduct {summary['asin']}: {summary['total_ratings']} ratings, "
+          f"{summary['average_stars']} stars average (all flavors combined)\n")
+    by_flavor = (
+        df.groupby("flavor", sort=False)
+          .agg(asins=("asin", lambda s: ", ".join(s)),
+               ratings=("ratings", lambda s: s.sum(min_count=1)),
+               written_reviews=("written_reviews", lambda s: s.sum(min_count=1)))
+          .sort_values("written_reviews", ascending=False, na_position="last")
+    )
+    with pd.option_context("display.max_colwidth", 60, "display.width", 140):
+        print(by_flavor.to_string())
+    print(f"\n{len(by_flavor)} flavors, {len(df)} variants (flavor x size)")
+    if by_flavor["written_reviews"].notna().any():
+        print(f"Written reviews across flavors: {int(by_flavor['written_reviews'].sum())}")
+
+
 def scrape(
     asin: str,
     pages: int = 5,
@@ -394,6 +650,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--out", type=Path, help="output CSV (default: data/amazon_reviews_<ASIN>.csv)")
     p.add_argument("--debug-html", type=Path, metavar="DIR", help="save HTML of empty pages here")
+    p.add_argument(
+        "--list-flavors",
+        action="store_true",
+        help="list the product's flavors and review counts instead of scraping reviews",
+    )
+    p.add_argument(
+        "--no-counts",
+        action="store_true",
+        help="with --list-flavors: list flavors only, skip the per-flavor review pages",
+    )
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -401,6 +667,22 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(message)s",
     )
+
+    if args.list_flavors:
+        try:
+            flavors, summary = list_flavors(
+                args.asin, args.domain, args.method, args.headless, args.login_wait,
+                counts=not args.no_counts, debug_dir=args.debug_html,
+            )
+        except RuntimeError as exc:
+            log.error("%s", exc)
+            return 1
+        print_flavor_table(flavors, summary)
+        out = args.out or Path("data") / f"flavors_{args.asin}.csv"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        flavors.to_csv(out, index=False)
+        log.info("Saved per-variant table to %s", out)
+        return 0
 
     df = scrape(
         args.asin, args.pages, args.domain, args.method, args.headless, args.login_wait, args.debug_html
