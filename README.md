@@ -8,6 +8,14 @@ This project analyzes Amazon customer reviews for **Boba Protein** with the goal
 
 I built a lightweight pipeline to collect review data from Amazon, clean and structure it in a dataset, and then apply **VADER sentiment analysis** + exploratory analysis to uncover trends over time and differences between products.
 
+## Repository Layout
+| Path | What it is |
+|------|------------|
+| `scrape_reviews.py` | Command-line scraper: fetches reviews for an ASIN and writes a CSV |
+| `sentiment_analysis.ipynb` | Cleaning, EDA, VADER sentiment, and word clouds (reads the CSV only) |
+| `data/amazon_reviews_B07HRJ2VPK.csv` | The 100-review sample from September 2025 (reviewer names removed) |
+| `requirements.txt` | Python dependencies |
+
 ## Business Questions
 - What is **overall customer sentiment** for Boba Protein?
 - Are there meaningful differences between flavors in:
@@ -28,6 +36,7 @@ The dataset used in the notebook contains:
 
 Fields collected/created include:
 - `rating`, `title`, `body`, `date_text`, `verified_purchase`, `helpful_votes`, `variant`
+- Reviewer names are **not** stored. The `title` column is empty in the 2025 sample: the original scraper captured the star text in its place (fixed in `scrape_reviews.py`).
 - Engineered columns: `Flavor`, `Date`, `Month`, `sent_compound`, `sent_label`
 
 ## Methods
@@ -37,7 +46,7 @@ Fields collected/created include:
   - Requests-based parsing (where possible)
   - **Selenium fallback** (became the main driver due to dynamic content / banners)
 - Parsed review elements including rating, review title/body, date, and variant info.
-- Saved results to a CSV and reloaded for analysis.
+- Saved results to a CSV; the notebook reads that file, so you can rerun the analysis without scraping again.
 
 ### 2) Cleaning & Feature Engineering
 - Converted rating strings → numeric ratings
@@ -93,6 +102,9 @@ A quick cross-check using rating bins showed:
 - High ratings were overwhelmingly associated with positive sentiment.
 - Low/mid ratings included a larger share of negative/neutral sentiment.
 
+### Helpful-Vote Weighting
+Weighting each review by `helpful_votes + 1` lowers Classic Milk Tea's weighted rating from **4.15 to ~3.89**. Its critical reviews drew more "helpful" votes than its five-star ones.
+
 ### Trends Over Time (Monthly)
 Monthly analysis suggests:
 - Review volume increases during summer months.
@@ -122,7 +134,27 @@ To strengthen this analysis for product and marketing decision-making:
 4. If available, connect to **sales / return / repeat purchase** metrics to see if online sentiment reflects customer behavior.
 
 ## How to Run
-1. Clone the repo
-2. Install dependencies:
-   ```bash
-   pip install pandas numpy matplotlib nltk wordcloud scipy statsmodels
+```bash
+git clone <this repo> && cd amz-reviews-sentiment
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+### Explore the data (no scraping needed)
+```bash
+jupyter lab sentiment_analysis.ipynb
+```
+The notebook reads `data/amazon_reviews_B07HRJ2VPK.csv` and writes `data/amazon_reviews_with_sentiment.csv` (git-ignored).
+
+### Collect fresh reviews
+Needs Google Chrome; Selenium downloads a matching driver automatically.
+```bash
+python scrape_reviews.py --asin B07HRJ2VPK --pages 10 --method selenium
+```
+Useful flags:
+- `--login-wait 120`: Amazon now often asks you to sign in before it shows all reviews. This keeps the Chrome window open so you can sign in **by hand**. The script never sees or stores your credentials.
+- `--headless`: run Chrome without a window. Amazon is more likely to block this.
+- `--debug-html debug_html/`: save the HTML of any page that parsed to zero reviews, for when Amazon changes its markup.
+- `--out path.csv`: choose the output file (default `data/amazon_reviews_<ASIN>.csv`).
+
+> **Note:** Amazon's Conditions of Use restrict automated access, and its markup changes often, so the selectors may need updating. Keep runs small and slow, and use this for personal research only.
