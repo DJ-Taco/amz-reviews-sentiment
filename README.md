@@ -12,9 +12,10 @@ I built a lightweight pipeline to collect review data from Amazon, clean and str
 | Path | What it is |
 |------|------------|
 | `scrape_reviews.py` | Command-line scraper: fetches reviews for an ASIN and writes a CSV |
+| `scrape_site_reviews.py` | Command-line scraper: fetches reviews from bobateaprotein.com (Okendo) and writes a CSV in the same format |
 | `sentiment_analysis.ipynb` | Cleaning, EDA, VADER sentiment, and word clouds (reads the CSV only) |
 | `data/amazon_reviews_B07HRJ2VPK.csv` | The 100-review sample from September 2025 (reviewer names removed) |
-| `tests/` | Offline parser tests (`python -m pytest tests`) |
+| `tests/` | Offline tests for both scrapers (`python -m pytest tests`) |
 | `requirements.txt` | Python dependencies |
 
 ## Business Questions
@@ -48,6 +49,7 @@ Fields collected/created include:
   - **Selenium fallback** (became the main driver due to dynamic content / banners)
 - Parsed review elements including rating, review title/body, date, and variant info.
 - Saved results to a CSV; the notebook reads that file, so you can rerun the analysis without scraping again.
+- Added a second scraper for the brand's own site (see [Brand-site reviews](#collect-reviews-from-bobateaproteincom)).
 
 ### 2) Cleaning & Feature Engineering
 - Converted rating strings → numeric ratings
@@ -165,3 +167,20 @@ Useful flags:
 - `--out path.csv`: choose the output file (default `data/amazon_reviews_<ASIN>.csv`).
 
 > **Note:** Amazon's Conditions of Use restrict automated access, and its markup changes often, so the selectors may need updating. Keep runs small and slow, and use this for personal research only.
+
+### Collect reviews from bobateaprotein.com
+The brand's Shopify store shows its reviews with Okendo, which serves them as JSON, so this scraper needs no browser:
+```bash
+python scrape_site_reviews.py --list-products --match "whey protein"
+```
+```bash
+python scrape_site_reviews.py --products classic-milk-tea vietnamese-coffee
+```
+- `--list-products`: print each product's review count and average rating, then exit.
+- `--products HANDLE ...` or `--match TEXT`: choose products by handle, or by text in the name (default: every product, merch included).
+- `--max-reviews N`: keep only the newest N reviews per product (default: all).
+- `--delay 1.0`: seconds between requests. `--out path.csv` (default `data/site_reviews_<date>.csv`).
+
+The CSV has the Amazon columns plus `source` (`site`) and `product` (the full product name). `variant` is written as `Flavor Name: Classic Milk Tea`, and `date_text` as `Reviewed on December 14, 2026`, so the notebook's `clean()` reads both files unchanged. `asin` is empty. Reviewer names are not stored.
+
+> **Note:** Reviews on a brand's own site are moderated by the brand and skew positive (Classic Milk Tea averages 4.81 there against 4.15 in the Amazon sample), and some are marked as incentivized. Keep that in mind when comparing the two sources.
